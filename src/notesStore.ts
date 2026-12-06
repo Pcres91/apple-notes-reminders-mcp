@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { gunzipSync, inflateSync } from "zlib";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "fs";
+import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync } from "fs";
 import { join } from "path";
 import { tmpdir, homedir } from "os";
 
@@ -214,6 +214,28 @@ function decodeNoteBodyCached(zpk: number, modDate: number | null, data: Buffer)
 
 // ── DB open helper ────────────────────────────────────────────────────────────
 
+// macOS checks Full Disk Access against the process's "responsible" app. MCP hosts such as
+// the Claude desktop app launch servers through a helper that disclaims that responsibility,
+// so the grant has to be on the node binary itself — granting it to the host app has no
+// effect. Name the exact binary (symlinks resolved, e.g. Homebrew's versioned Cellar path),
+// since that's what has to be added in System Settings.
+function noAccessError(): Error {
+  let nodeBin = process.execPath;
+  try {
+    nodeBin = realpathSync(nodeBin);
+  } catch {
+    // keep the unresolved path
+  }
+  return new Error(
+    "Apple Notes database not accessible: macOS denied read access to NoteStore.sqlite. " +
+      `Add the Node.js binary running this server (${nodeBin}) to System Settings > Privacy & Security > Full Disk Access, ` +
+      "then restart the MCP client. Granting Full Disk Access to the client app (e.g. Claude) is not enough " +
+      "if it launches MCP servers as their own responsible process, as the Claude desktop app does. " +
+      "Use a node binary only this server runs (install.sh sets one up at ~/.apple-notes-reminders-mcp/bin/node), " +
+      "since every script run by that binary gets the same access."
+  );
+}
+
 function openDbUncached(): { db: Database.Database; cleanup: () => void } {
   let tmpDir: string | null = null;
   let dbFile = DB_PATH;
@@ -234,15 +256,11 @@ function openDbUncached(): { db: Database.Database; cleanup: () => void } {
         }
       } catch (copyErr: any) {
         rmSync(tmpDir, { recursive: true, force: true });
-        throw new Error(
-          "Apple Notes database not accessible. Grant Full Disk Access to this application in System Settings > Privacy & Security > Full Disk Access."
-        );
+        throw noAccessError();
       }
       dbFile = tmpDb;
     } else if (err.message?.includes("EPERM") || err.code === "EPERM" || String(err).includes("EPERM")) {
-      throw new Error(
-        "Apple Notes database not accessible. Grant Full Disk Access to this application in System Settings > Privacy & Security > Full Disk Access."
-      );
+      throw noAccessError();
     } else {
       throw err;
     }
@@ -260,9 +278,7 @@ function openDbUncached(): { db: Database.Database; cleanup: () => void } {
   } catch (err: any) {
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
     if (err.message?.includes("EPERM") || err.code === "EPERM") {
-      throw new Error(
-        "Apple Notes database not accessible. Grant Full Disk Access to this application in System Settings > Privacy & Security > Full Disk Access."
-      );
+      throw noAccessError();
     }
     throw err;
   }

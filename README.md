@@ -58,13 +58,19 @@ EventKit's public API has no `flagged` property, so it's read and written entire
 - **Node.js 18+** (uses `better-sqlite3` for SQLite access)
 - Notes.app and Reminders.app set up and signed in to an account
 - **Automation permission**: the host application (e.g. Claude Desktop) must be allowed to control Notes and Reminders — macOS will prompt on first use, or grant it in System Settings › Privacy & Security › Automation
-- **Full Disk Access**: required for the host application to read the NoteStore database at `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite` — grant it in System Settings › Privacy & Security › Full Disk Access
+- **Full Disk Access**: required to read the NoteStore database at `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite`. macOS checks it against the **node binary** that runs the server, not the host app, because the Claude desktop app launches MCP servers as their own responsible process. Whatever runs on that binary gets the access, so `install.sh` installs a private copy of the official Node.js build (same version as your `node`, checksum- and signature-verified) at `~/.apple-notes-reminders-mcp/bin/node` and registers the server with it: grant Full Disk Access to that path only (System Settings › Privacy & Security › Full Disk Access › +, then ⌘⇧G). `./install.sh --use-system-node` skips this and uses `node` on your PATH instead. The server's error message prints the exact path to add
 
 ### macOS version notes
 
 Column names and numeric entity ids inside `ZICCLOUDSYNCINGOBJECT` shift across macOS/Notes.app versions (e.g. `ZACCOUNT1` through `ZACCOUNT8` have all been seen as the live folder→account foreign key on different systems, and `Z_ENT` values for `ICAccount`/`ICAttachment`/`ICMedia` are not stable). `notesStore.ts`'s `detectSchema()` re-detects these on every cache miss rather than hardcoding any of them — see the comments there before hardcoding a new column name. This was developed and tested against macOS 26 (Tahoe); the detection logic is written to tolerate older versions but hasn't been verified against them.
 
 ## Install
+
+```bash
+./install.sh
+```
+
+This installs dependencies, builds the TypeScript and the Swift reminders daemon, sets up the server's private node binary (see Requirements & permissions above), and registers the server in Claude Desktop's config. To build without registering anything:
 
 ```bash
 npm install
