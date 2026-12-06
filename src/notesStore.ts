@@ -231,7 +231,7 @@ function noAccessError(): Error {
       `Add the Node.js binary running this server (${nodeBin}) to System Settings > Privacy & Security > Full Disk Access, ` +
       "then restart the MCP client. Granting Full Disk Access to the client app (e.g. Claude) is not enough " +
       "if it launches MCP servers as their own responsible process, as the Claude desktop app does. " +
-      "Use a node binary only this server runs (install.sh sets one up at ~/.apple-notes-reminders-mcp/bin/node), " +
+      "Use a node binary only this server runs (install.sh sets one up at ~/.apple-notes-reminders-mcp/bin/apple-notes-mcp-node), " +
       "since every script run by that binary gets the same access."
   );
 }

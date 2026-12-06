@@ -22,7 +22,10 @@ SERVER_NAME="apple-notes-reminders"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_DIR="$HOME/Library/Application Support/Claude"
 CONFIG_FILE="$CONFIG_DIR/claude_desktop_config.json"
-PRIVATE_NODE="$HOME/.apple-notes-reminders-mcp/bin/node"
+# Named distinctly (not "node") so its Full Disk Access row in System Settings,
+# which shows only the file name, can't be mistaken for a shared node.
+PRIVATE_NODE="$HOME/.apple-notes-reminders-mcp/bin/apple-notes-mcp-node"
+LEGACY_PRIVATE_NODE="$HOME/.apple-notes-reminders-mcp/bin/node"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: this server is macOS-only" >&2
@@ -86,6 +89,10 @@ else
     install -m 755 "$EXTRACTED" "$PRIVATE_NODE"
     echo "    installed $PRIVATE_NODE"
     echo "    (if you had granted Full Disk Access to an older copy, re-add it below)"
+  fi
+  if [[ -e "$LEGACY_PRIVATE_NODE" ]]; then
+    rm -f "$LEGACY_PRIVATE_NODE"
+    echo "    removed old private binary $LEGACY_PRIVATE_NODE (re-grant Full Disk Access to the new path below)"
   fi
   NODE_BIN="$PRIVATE_NODE"
 fi
