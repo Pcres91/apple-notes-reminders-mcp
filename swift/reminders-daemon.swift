@@ -56,6 +56,33 @@ func findReminder(identifier: String) -> EKReminder? {
     return found
 }
 
+/// When a time-based alarm fires; nil for location alarms.
+func alarmDate(_ alarm: EKAlarm, due: Date?) -> Date? {
+    if alarm.structuredLocation != nil { return nil }
+    if let absolute = alarm.absoluteDate { return absolute }
+    return due?.addingTimeInterval(alarm.relativeOffset)
+}
+
+/// Changes the due date and moves the alerts with it. EventKit stores alarms as
+/// separate absolute times, so setting dueDateComponents alone leaves the
+/// reminder firing at the old time. Early alerts keep their lead time, location
+/// alarms are untouched, and exactly one alert fires at the new due time.
+func setDueDate(_ r: EKReminder, to comps: DateComponents) {
+    guard let newDue = Calendar.current.date(from: comps) else { return }
+    let oldDue = r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
+    var early = Set<Date>()
+    for alarm in r.alarms ?? [] where alarm.structuredLocation == nil {
+        if let oldDue = oldDue, let fires = alarmDate(alarm, due: oldDue), fires < oldDue {
+            early.insert(newDue.addingTimeInterval(fires.timeIntervalSince(oldDue)))
+        }
+        r.removeAlarm(alarm)
+    }
+    r.dueDateComponents = comps
+    r.startDateComponents = comps
+    r.addAlarm(EKAlarm(absoluteDate: newDue))
+    for date in early { r.addAlarm(EKAlarm(absoluteDate: date)) }
+}
+
 func reminderToDict(_ r: EKReminder) -> [String: Any] {
     let iso = ISO8601DateFormatter()
     var dict: [String: Any] = [
@@ -72,6 +99,9 @@ func reminderToDict(_ r: EKReminder) -> [String: Any] {
         "isRecurring": !(r.recurrenceRules?.isEmpty ?? true),
         "modifiedDate": r.lastModifiedDate.map { iso.string(from: $0) } ?? "",
     ]
+    // Time-based alerts as absolute times. The due date alone doesn't show when a reminder fires.
+    let alerts = (r.alarms ?? []).compactMap { alarmDate($0, due: r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }) }
+    dict["alerts"] = alerts.sorted().map { iso.string(from: $0) }
     if let rule = r.recurrenceRules?.first {
         let freqStr: String
         switch rule.frequency {
@@ -229,7 +259,7 @@ func handleCreateReminder(id: String, params: [String: Any]) {
     }
     do {
         try store.save(r, commit: true)
-        respond(id: id, result: ["id": r.calendarItemIdentifier, "name": r.title ?? ""])
+        respond(id: id, result: reminderToDict(r))
     } catch {
         respondError(id: id, message: "Save failed: \(error.localizedDescription)")
     }
@@ -249,15 +279,16 @@ func handleUpdateReminder(id: String, params: [String: Any]) {
             r.alarms?.forEach { r.removeAlarm($0) }
             r.recurrenceRules?.forEach { r.removeRecurrenceRule($0) }
         } else if let comps = parseDate(dueISO) {
-            r.dueDateComponents = comps
-            r.startDateComponents = comps
+            setDueDate(r, to: comps)
+        } else {
+            respondError(id: id, message: "Invalid due date: \(dueISO)"); return
         }
     }
     if let listName = params["listName"] as? String {
         guard let cal = findList(named: listName) else { respondError(id: id, message: "List not found: \(listName)"); return }
         r.calendar = cal
     }
-    if let earlyMinutes = params["earlyAlarmMinutes"] as? [Int], let dueDate = r.dueDateComponents?.date {
+    if let earlyMinutes = params["earlyAlarmMinutes"] as? [Int], let dueDate = r.dueDateComponents.flatMap({ Calendar.current.date(from: $0) }) {
         addEarlyAlarms(r, dueDate: dueDate, minutes: earlyMinutes)
     }
     if let locDict = params["locationAlarm"] as? [String: Any] {
@@ -273,7 +304,7 @@ func handleUpdateReminder(id: String, params: [String: Any]) {
     }
     do {
         try store.save(r, commit: true)
-        respond(id: id, result: ["ok": true])
+        respond(id: id, result: reminderToDict(r))
     } catch {
         respondError(id: id, message: "Update failed: \(error.localizedDescription)")
     }

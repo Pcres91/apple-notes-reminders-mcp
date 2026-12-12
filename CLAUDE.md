@@ -14,11 +14,12 @@ npm run build:swift   # swiftc swift/reminders-daemon.swift -o swift/reminders-d
 npm start             # node dist/index.js (the MCP server, stdio transport)
 ```
 
-There is no lint script and no `npm test`. Test suites are standalone scripts:
+There is no lint script. `npm test` builds and runs the two deterministic suites (markdown and dates). The suites are standalone scripts:
 
 ```bash
 npm run build && node scripts/test-phase2.mjs             # protobuf/checklist decoder
 npm run build && node scripts/test-markdown.mjs            # markdown -> Notes-HTML converter
+npm run build && node scripts/test-dates.mjs               # reminder date parsing
 npm run build && node scripts/test-schema-detection.mjs    # schema-detection sanity checks (live DB)
 ```
 
@@ -79,13 +80,17 @@ Adding an image attachment via this server isn't supported — a Shortcuts-CLI r
 
 ### src/reminders.ts + swift/reminders-daemon.swift
 
-`reminders.ts` lazily spawns `swift/reminders-daemon` (a long-lived child process, built by `npm run build:swift`) and speaks JSON-per-line over its stdin/stdout, matching requests to responses by a `randomUUID()` id (see `ensureDaemon`/`call`). Every daemon call has a timeout (`CALL_TIMEOUT_MS`) that rejects and clears the pending entry so a hung daemon can't leak unresolved promises; if the daemon process exits, respawning backs off exponentially (`consecutiveFailedSpawns`, capped at `MAX_RESTART_BACKOFF_MS`) to avoid a tight crash loop. The daemon (`handleCommand` switch in `reminders-daemon.swift`) implements one case per command: `list-lists`, `list-reminders`, `create-reminder`, `*-where` filters, etc. Natural-language due dates (via `chrono-node`) are parsed to ISO strings in `reminders.ts` before being sent to the daemon — the Swift side only deals with ISO dates, never natural language. Subtask operations (`addSubtask`/`completeSubtask`) go through `src/applescript.ts` instead, following the same argv-only rule as `notes.ts`.
+`reminders.ts` lazily spawns `swift/reminders-daemon` (a long-lived child process, built by `npm run build:swift`) and speaks JSON-per-line over its stdin/stdout, matching requests to responses by a `randomUUID()` id (see `ensureDaemon`/`call`). Every daemon call has a timeout (`CALL_TIMEOUT_MS`) that rejects and clears the pending entry so a hung daemon can't leak unresolved promises; if the daemon process exits, respawning backs off exponentially (`consecutiveFailedSpawns`, capped at `MAX_RESTART_BACKOFF_MS`) to avoid a tight crash loop. The daemon (`handleCommand` switch in `reminders-daemon.swift`) implements one case per command: `list-lists`, `list-reminders`, `create-reminder`, `*-where` filters, etc. Natural-language due dates (via `chrono-node`) are parsed to ISO strings by `src/dates.ts` before being sent to the daemon — the Swift side only deals with ISO dates, never natural language. Subtask operations (`addSubtask`/`completeSubtask`) go through `src/applescript.ts` instead, following the same argv-only rule as `notes.ts`.
 
 The compiled `swift/reminders-daemon` binary is gitignored, not committed — it's built from `swift/reminders-daemon.swift` by `npm run build:swift` (also wired into `postinstall`). If you edit the `.swift` file, rebuild before testing.
 
 EventKit's public API has no `flagged` property, so it's read/written entirely via AppleScript (`fetchFlaggedIds`/`setReminderFlagged` in `reminders.ts`) and merged into EventKit-sourced `Reminder` objects by id. A whole-library scan is slow (AppleScript's per-property IPC overhead measured well over 90s against a real library at one point — see `FLAGGED_FULL_SCAN_TIMEOUT_MS`), so `listReminders`/`searchReminders` only merge `flagged` in when scoped to a single list; `queryRemindersWhere`/`viewReminders`/the `*_where` bulk ops pay the full-scan cost only when the caller explicitly filters on `flagged`, and the bulk ops (`delete/complete/move-where`) fall back to per-id calls in that case since the daemon's native filter can't express it.
 
 The daemon's `parseDate`/`parseISODate` must accept fractional-second ISO timestamps (`"...T00:00:00.000Z"`) — a plain `ISO8601DateFormatter()` silently rejects them (`.withFractionalSeconds` isn't in its default `formatOptions`), which was a real, previously-undetected bug: every due date sent from Node (`Date#toISOString()` always includes milliseconds) was silently dropped. Fixed via a shared `parseISODate()` that tries the fractional-seconds formatter first, falling back to the plain one.
+
+`src/dates.ts` is the only place dates are parsed. Never use `chrono.nl` there: it is the Dutch locale, not "natural language", and using it once turned "March 11, 2027 9:00" into today at 9:00. Because chrono matches fragments, `parseNaturalDate` rejects input with anything left over, and `requireDate` throws rather than letting a caller drop the date (for the `*_where` filters, dropping a bound would widen a bulk delete). Numeric dates are day-first.
+
+EventKit stores alarms separately from the due date, so changing `dueDateComponents` alone leaves the reminder firing at its old time. Always change a due date through the daemon's `setDueDate`, which moves the on-time alert, shifts early alerts by the same amount and leaves location alarms alone. To verify alerts, use the `alerts` field from `reminders_get` or `EKAlarm.absoluteDate`; AppleScript's `remind me date` was seen reporting the due date while the real alarm was still at the old time.
 
 `reminders_view` (today/planned/overdue/urgent/flagged/completed) and recurrence/early-alarm/location-alarm support are built on top of the same `create-reminder`/`update-reminder`/`query-where` commands — recurrence needs `startDateComponents` set alongside `dueDateComponents` for EventKit to anchor it, and location alarms use `EKAlarm.structuredLocation` + `.proximity`. Reminder templates and saved filter "views" (`reminders_save_template`/`reminders_save_view` and friends) are pure server-side emulation — JSON files under `~/.apple-notes-reminders-mcp/`, since EventKit has no such concept; there's nothing in the daemon for these.
 

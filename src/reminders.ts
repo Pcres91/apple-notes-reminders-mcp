@@ -1,12 +1,12 @@
 import { spawn } from "child_process";
 import type { ChildProcess } from "child_process";
-import * as chrono from "chrono-node";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
 import path from "path";
 import { homedir } from "os";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { runAppleScript } from "./applescript.js";
+import { requireDate } from "./dates.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_BIN = path.join(__dirname, "..", "swift", "reminders-daemon");
@@ -140,6 +140,7 @@ export interface Reminder {
   isRecurring?: boolean;
   recurrence?: { frequency: string; interval: number };
   modifiedDate?: string;
+  alerts?: string[];
 }
 
 export interface RecurrenceInput {
@@ -160,12 +161,6 @@ export interface LocationAlarmInput {
 export interface ReminderList {
   id: string;
   name: string;
-}
-
-// ─── Natural language date parsing ───────────────────────────────────────────
-
-export function parseNaturalDate(input: string): Date | null {
-  return chrono.nl.parseDate(input) ?? chrono.parseDate(input) ?? null;
 }
 
 // ─── Flagged (AppleScript — EventKit's public API has no "flagged" property) ──
@@ -315,46 +310,59 @@ export async function createReminder(options: {
   recurrence?: RecurrenceInput;
   earlyAlarmMinutes?: number[];
   locationAlarm?: LocationAlarmInput;
-}): Promise<string> {
+}): Promise<{ id: string; dueDate: string }> {
   const params: Record<string, unknown> = { name: options.name };
   if (options.body) params.body = options.body;
   if (options.listName) params.listName = options.listName;
   if (options.priority !== undefined) params.priority = options.priority;
   if (options.url) params.url = options.url;
   if (options.dueDateInput) {
-    const parsed = parseNaturalDate(options.dueDateInput);
-    if (parsed) params.dueDate = parsed.toISOString();
+    params.dueDate = requireDate(options.dueDateInput, "due_date", { forward: true }).toISOString();
   }
   if (options.earlyAlarmMinutes) params.earlyAlarmMinutes = options.earlyAlarmMinutes;
   if (options.recurrence) params.recurrence = options.recurrence;
   if (options.locationAlarm) params.locationAlarm = options.locationAlarm;
-  const id = ((await call("create-reminder", params)) as { id: string }).id;
+  const { id, dueDate } = (await call("create-reminder", params)) as { id: string; dueDate: string };
   if (options.flagged) await setReminderFlagged(id, true);
-  return id;
+  return { id, dueDate };
 }
 
 export async function createRemindersBatch(
   items: Array<{ name: string; body?: string; dueDateInput?: string; priority?: number; url?: string }>,
   listName?: string
 ): Promise<{ created: number; failed: number; errors: Array<{ index: number; name: string; error: string }> }> {
-  const payload = items.map((item) => {
+  const errors: Array<{ index: number; name: string; error: string }> = [];
+  const payload: Record<string, unknown>[] = [];
+  const originalIndex: number[] = []; // payload position -> position in `items`
+  items.forEach((item, i) => {
     const p: Record<string, unknown> = { name: item.name };
     if (item.body) p.body = item.body;
     if (item.priority !== undefined) p.priority = item.priority;
     if (item.url) p.url = item.url;
     if (item.dueDateInput) {
-      const parsed = parseNaturalDate(item.dueDateInput);
-      if (parsed) p.dueDate = parsed.toISOString();
+      try {
+        p.dueDate = requireDate(item.dueDateInput, "due_date", { forward: true }).toISOString();
+      } catch (err) {
+        errors.push({ index: i, name: item.name, error: (err as Error).message });
+        return;
+      }
     }
-    return p;
+    payload.push(p);
+    originalIndex.push(i);
   });
+  if (payload.length === 0) return { created: 0, failed: errors.length, errors };
   const params: Record<string, unknown> = { items: payload };
   if (listName) params.listName = listName;
-  return call("create-batch", params) as Promise<{
+  const result = (await call("create-batch", params)) as {
     created: number;
     failed: number;
     errors: Array<{ index: number; name: string; error: string }>;
-  }>;
+  };
+  return {
+    created: result.created,
+    failed: result.failed + errors.length,
+    errors: [...errors, ...result.errors.map((e) => ({ ...e, index: originalIndex[e.index] ?? e.index }))],
+  };
 }
 
 export async function updateReminder(
@@ -371,7 +379,7 @@ export async function updateReminder(
     earlyAlarmMinutes?: number[];
     locationAlarm?: LocationAlarmInput;
   }
-): Promise<void> {
+): Promise<{ dueDate: string }> {
   const params: Record<string, unknown> = { identifier };
   if (updates.name !== undefined) params.name = updates.name;
   if (updates.body !== undefined) params.body = updates.body;
@@ -382,15 +390,15 @@ export async function updateReminder(
     if (updates.dueDateInput === "none" || updates.dueDateInput === "remove") {
       params.dueDate = "none";
     } else {
-      const parsed = parseNaturalDate(updates.dueDateInput);
-      if (parsed) params.dueDate = parsed.toISOString();
+      params.dueDate = requireDate(updates.dueDateInput, "due_date", { forward: true }).toISOString();
     }
   }
   if (updates.earlyAlarmMinutes) params.earlyAlarmMinutes = updates.earlyAlarmMinutes;
   if (updates.recurrence !== undefined) params.recurrence = updates.recurrence;
   if (updates.locationAlarm) params.locationAlarm = updates.locationAlarm;
-  await call("update-reminder", params);
+  const { dueDate } = (await call("update-reminder", params)) as { dueDate: string };
   if (updates.flagged !== undefined) await setReminderFlagged(identifier, updates.flagged);
+  return { dueDate };
 }
 
 export async function completeReminder(identifier: string, completed: boolean): Promise<void> {
@@ -438,14 +446,10 @@ function buildFilterParams(f: ReminderFilter): Record<string, unknown> {
   if (f.priorityAtMost !== undefined) p.priorityAtMost = f.priorityAtMost;
   if (f.priorityAtLeast !== undefined) p.priorityAtLeast = f.priorityAtLeast;
   if (f.hasDueDate !== undefined) p.hasDueDate = f.hasDueDate;
-  if (f.dueBefore) {
-    const d = parseNaturalDate(f.dueBefore);
-    if (d) p.dueBefore = d.toISOString();
-  }
-  if (f.dueAfter) {
-    const d = parseNaturalDate(f.dueAfter);
-    if (d) p.dueAfter = d.toISOString();
-  }
+  // An unreadable date must throw, not be skipped: dropping the bound would widen
+  // the filter, and delete-where/complete-where act on whatever it matches.
+  if (f.dueBefore) p.dueBefore = requireDate(f.dueBefore, "due_before").toISOString();
+  if (f.dueAfter) p.dueAfter = requireDate(f.dueAfter, "due_after").toISOString();
   return p;
 }
 
@@ -699,7 +703,7 @@ export async function deleteReminderTemplate(templateName: string): Promise<bool
 export async function createReminderFromTemplate(
   templateName: string,
   overrides: Partial<ReminderTemplateFields> = {}
-): Promise<string> {
+): Promise<{ id: string; dueDate: string }> {
   const store = loadJsonStore<ReminderTemplateFields>(TEMPLATES_FILE);
   const template = store[templateName];
   if (!template) throw new Error(`Template not found: ${templateName}`);

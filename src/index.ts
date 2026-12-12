@@ -5,6 +5,7 @@ import { readFileSync, statSync } from "fs";
 
 import * as Notes from "./notes.js";
 import * as Reminders from "./reminders.js";
+import { formatDate } from "./dates.js";
 
 const server = new McpServer({ name: "apple-notes-reminders-mcp", version: "1.0.0" });
 
@@ -358,14 +359,17 @@ server.tool(
   }
 );
 
+// Reports the due date as actually saved, so a misread date is visible to the caller.
+const dueSuffix = (iso: string): string => (iso ? ` · due: ${formatDate(new Date(iso))}` : "");
+
 server.tool(
   "reminders_create",
-  "Create a reminder. Due dates accept natural language: 'tomorrow at 10am', 'next Friday', 'December 25 9:00'",
+  "Create a reminder. Due dates accept ISO (2027-03-11T09:00:00) or English ('tomorrow at 10am', '11 March 2027 9:00'); a date that can't be understood is an error and nothing is created.",
   {
     name: z.string().describe("Reminder name"),
     body: z.string().optional().describe("Notes / description"),
     list: z.string().optional().describe("List name (defaults to default list)"),
-    due_date: z.string().optional().describe("Due date in natural language"),
+    due_date: z.string().optional().describe("Date and time, e.g. 2027-03-11T09:00:00 (local time), '11 March 2027 9:00' or 'tomorrow at 10am'. Numeric dates are day-first. Include a time"),
     priority: z.number().min(0).max(9).optional().describe("Priority: 0=none, 1=high, 5=medium, 9=low"),
     url: z.string().optional().describe("URL to attach"),
     flagged: z.boolean().optional().describe("Mark as flagged"),
@@ -377,28 +381,23 @@ server.tool(
   },
   CREATE,
   async ({ name, body, list, due_date, priority, url, flagged, recurrence, early_reminders, location_alarm }) => {
-    const id = await Reminders.createReminder({
+    const { id, dueDate } = await Reminders.createReminder({
       name, body, listName: list, dueDateInput: due_date, priority, url, flagged,
       recurrence, earlyAlarmMinutes: early_reminders, locationAlarm: location_alarm,
     });
-    let dateMsg = "";
-    if (due_date) {
-      const d = Reminders.parseNaturalDate(due_date);
-      dateMsg = d ? ` · due: ${d.toLocaleString("en-US")}` : " · date not recognized";
-    }
-    return { content: [{ type: "text", text: `Created (${id})${dateMsg}` }] };
+    return { content: [{ type: "text", text: `Created (${id})${dueSuffix(dueDate)}` }] };
   }
 );
 
 server.tool(
   "reminders_create_batch",
-  "Create multiple reminders in one call (single database commit — fast even for large batches). All items land in the same list. Due dates accept natural language ('tomorrow at 10am', 'next Friday'). Returns a short summary — no individual IDs.",
+  "Create multiple reminders in one call (single database commit — fast even for large batches). All items land in the same list. Due dates accept ISO or English ('tomorrow at 10am'); an item whose date can't be understood is reported as failed and not created. Returns a short summary — no individual IDs.",
   {
     list: z.string().describe("List to add all reminders to"),
     items: z.array(z.object({
       name: z.string().describe("Reminder name"),
       body: z.string().optional().describe("Notes / description"),
-      due_date: z.string().optional().describe("Due date in natural language"),
+      due_date: z.string().optional().describe("Date and time, e.g. 2027-03-11T09:00:00 (local time), '11 March 2027 9:00' or 'tomorrow at 10am'. Numeric dates are day-first. Include a time"),
       priority: z.number().min(0).max(9).optional().describe("Priority: 0=none, 1=high, 5=medium, 9=low"),
       url: z.string().optional().describe("URL to attach"),
     })).min(1).describe("Reminders to create"),
@@ -422,7 +421,7 @@ server.tool(
     identifier: z.string().describe("Reminder name or ID"),
     name: z.string().optional().describe("New name"),
     body: z.string().optional().describe("New notes"),
-    due_date: z.string().optional().describe("New due date in natural language, or 'none' to remove"),
+    due_date: z.string().optional().describe("New due date: ISO (2027-03-11T09:00:00) or English ('tomorrow at 10am'), or 'none' to remove. The due-date alert moves with it and early alerts keep their lead time"),
     priority: z.number().min(0).max(9).optional().describe("New priority"),
     url: z.string().optional().describe("New URL"),
     list: z.string().optional().describe("Move to list"),
@@ -435,11 +434,11 @@ server.tool(
   },
   DESTRUCTIVE,
   async ({ identifier, name, body, due_date, priority, url, list, flagged, recurrence, early_reminders, location_alarm }) => {
-    await Reminders.updateReminder(identifier, {
+    const { dueDate } = await Reminders.updateReminder(identifier, {
       name, body, dueDateInput: due_date, priority, url, listName: list, flagged,
       recurrence, earlyAlarmMinutes: early_reminders, locationAlarm: location_alarm,
     });
-    return { content: [{ type: "text", text: "Reminder updated." }] };
+    return { content: [{ type: "text", text: `Reminder updated.${due_date ? dueSuffix(dueDate) || " · no due date" : ""}` }] };
   }
 );
 
@@ -646,7 +645,7 @@ const templateFieldsShape = {
   name: z.string().describe("Reminder name"),
   body: z.string().optional().describe("Notes / description"),
   list: z.string().optional().describe("List name"),
-  due_date: z.string().optional().describe("Due date in natural language"),
+  due_date: z.string().optional().describe("Date and time, e.g. 2027-03-11T09:00:00 (local time), '11 March 2027 9:00' or 'tomorrow at 10am'. Numeric dates are day-first. Include a time"),
   priority: z.number().min(0).max(9).optional().describe("Priority: 0=none, 1=high, 5=medium, 9=low"),
   url: z.string().optional().describe("URL to attach"),
   flagged: z.boolean().optional().describe("Mark as flagged"),
@@ -730,8 +729,8 @@ server.tool(
   CREATE,
   async ({ template_name, ...overrides }) => {
     try {
-      const id = await Reminders.createReminderFromTemplate(template_name, toTemplateFields(overrides));
-      return { content: [{ type: "text", text: `Created (${id}) from template "${template_name}".` }] };
+      const { id, dueDate } = await Reminders.createReminderFromTemplate(template_name, toTemplateFields(overrides));
+      return { content: [{ type: "text", text: `Created (${id}) from template "${template_name}"${dueSuffix(dueDate)}` }] };
     } catch (err) {
       return { content: [{ type: "text", text: String(err) }], isError: true };
     }
